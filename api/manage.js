@@ -24,12 +24,12 @@ export default async function(req,res){
     SELECT jsonb_build_object(
      'members',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
       SELECT m.id,m.member_no,m.name,
-       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.phone ELSE NULL END AS phone,
-       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.email ELSE NULL END AS email,
+       CASE WHEN $1='admin' OR EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.phone ELSE NULL END AS phone,
+       CASE WHEN $1='admin' OR EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.email ELSE NULL END AS email,
        m.joined_on,m.status,
-       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.notes ELSE '' END AS notes,
+       CASE WHEN $1='admin' OR EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.notes ELSE '' END AS notes,
        m.created_at,m.updated_at,
-       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.photo_url ELSE '' END AS photo_url
+       CASE WHEN $1='admin' OR EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.photo_url ELSE '' END AS photo_url
       FROM members m
       WHERE ($1='admin' OR ($1='group_leader' AND m.status IN ('active','suspended') AND EXISTS(SELECT 1 FROM app_users au WHERE au.member_id=m.id AND au.active=true) AND EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id)) OR m.id=$2)
       ORDER BY m.created_at DESC
@@ -191,13 +191,13 @@ export default async function(req,res){
    return res.json({ok:true});
   }
   if(action==='send_notification'){
-   if(!['admin','group_leader'].includes(currentUser.role))return res.status(403).json({error:'只有管理员或组长可以发送通知'});
+   if(!['admin','system_admin','group_leader'].includes(currentUser.role))return res.status(403).json({error:'只有管理员或组长可以发送通知'});
    if(!ok(b.title)||!ok(b.body))return res.status(400).json({error:'请填写通知标题和内容'});
    if(currentUser.role==='group_leader'){
     const r=await db.query("INSERT INTO user_notifications(user_id,title,body,category,sender_id) SELECT DISTINCT au.id,$1,$2,'group',$3 FROM app_users au JOIN group_roles gr ON gr.member_id=au.member_id WHERE gr.group_id=$4 AND au.active=true",[String(b.title).trim(),String(b.body).trim(),currentUser.id,currentUser.group_id]);
     return res.json({sent:r.rowCount||0});
    }
-   const target=['all','member','group_leader','admin'].includes(b.target)?b.target:'all';
+   const target=['all','member','group_leader','admin','system_admin'].includes(b.target)?b.target:'all';
    const r=await db.query("INSERT INTO user_notifications(user_id,title,body,category,sender_id) SELECT id,$1,$2,'general',$3 FROM app_users WHERE active=true AND ($4='all' OR role=$4)",[String(b.title).trim(),String(b.body).trim(),currentUser.id,target]);
    return res.json({sent:r.rowCount||0});
   }
@@ -239,11 +239,15 @@ export default async function(req,res){
   }
   if(action==='delete_user'){
    if(!ok(b.id)||b.id===currentUser.id)return res.status(400).json({error:'不能删除当前登录账号'});
+   const target=await db.query("SELECT role FROM app_users WHERE id=$1",[b.id]);
+   if(target.rows[0]?.role==='system_admin'&&!isSystemAdmin)return res.status(403).json({error:'只有系统管理员可以管理系统管理员账号'});
+   if(target.rows[0]?.role==='system_admin'){const n=await db.query("SELECT count(*)::int AS n FROM app_users WHERE role='system_admin' AND active=true");if(Number(n.rows[0].n)<=1)return res.status(409).json({error:'不能删除最后一名系统管理员'});}
    const r=await db.query("DELETE FROM app_users WHERE id=$1 RETURNING id",[b.id]);
    return res.json({deleted:r.rows.length>0});
   }
   if(action==='set_user_active'){
    if(!ok(b.id)||b.id===currentUser.id)return res.status(400).json({error:'不能停用当前登录账号'});
+   const target=await db.query("SELECT role FROM app_users WHERE id=$1",[b.id]);if(target.rows[0]?.role==='system_admin'&&!isSystemAdmin)return res.status(403).json({error:'只有系统管理员可以管理系统管理员账号'});if(target.rows[0]?.role==='system_admin'&&!b.active){const n=await db.query("SELECT count(*)::int AS n FROM app_users WHERE role='system_admin' AND active=true");if(Number(n.rows[0].n)<=1)return res.status(409).json({error:'不能停用最后一名系统管理员'});}
    const r=await db.query("UPDATE app_users SET active=$2 WHERE id=$1 AND ($2=false OR NOT EXISTS(SELECT 1 FROM members WHERE members.id=app_users.member_id AND members.status='left')) RETURNING id,username,active",[b.id,!!b.active]);
    if(!r.rows.length)return res.status(409).json({error:'该会员已退出，不能重新启用账号；请先在会员档案恢复状态'});
    if(!b.active)await db.query("DELETE FROM app_sessions WHERE user_id=$1",[b.id]);
@@ -304,7 +308,7 @@ export default async function(req,res){
      const r=await db.query("INSERT INTO group_roles(group_id,member_id,role) SELECT $1,m.id,'member' FROM members m WHERE m.id=$2 AND ($3='admin' OR (EXISTS(SELECT 1 FROM app_users au WHERE au.member_id=m.id AND au.active=true) AND NOT EXISTS(SELECT 1 FROM group_roles other WHERE other.member_id=m.id AND other.group_id<>$1))) ON CONFLICT(group_id,member_id) DO NOTHING RETURNING id",[b.group_id,memberId]);
      changed+=r.rowCount||0;
     }else{
-     const r=await db.query("DELETE FROM group_roles WHERE group_id=$1 AND member_id=$2 AND ($3='admin' OR role='member') RETURNING id",[b.group_id,memberId,currentUser.role]);
+     const r=await db.query("DELETE FROM group_roles WHERE group_id=$1 AND member_id=$2 AND ($3='admin' OR role='member') RETURNING id",[b.group_id,memberId,currentUser.role==='system_admin'?'admin':currentUser.role]);
      changed+=r.rowCount||0;
     }
    }
