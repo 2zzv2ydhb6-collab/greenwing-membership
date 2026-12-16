@@ -17,7 +17,7 @@ export default async function(req,res){try{
  if(b.action==='register_invite'){
   const code=String(b.invite_code||'').trim().toUpperCase();
   if(!/^[A-Z2-9]{8,16}$/.test(code))return res.status(400).json({error:'请输入有效的邀请码'});
-  if(!/^[\p{L}\p{M}·•・.'’ -]{2,32}$/u.test(String(b.username||'').trim())||(b.password||'').length<10)return res.status(400).json({error:'用户名需3-32位字母、数字或下划线，密码至少10位'});
+  if(!/^[\p{L}\p{M}·•・.'’ -]{2,32}$/u.test(String(b.username||'').trim())||(b.password||'').length<10)return res.status(400).json({error:'请输入2-32个字符的真实姓名（可使用中文或英文姓名），密码至少10位'});
   const salt=randomToken(),hash=await passwordHash(b.password,salt),codeHash=await digest(code);
   const created=await db.query("WITH claimed AS (UPDATE member_invites SET used_at=now() WHERE code_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING member_id,invite_role,group_id) INSERT INTO app_users(username,password_hash,password_salt,role,member_id,group_id) SELECT $2,$3,$4,invite_role,member_id,group_id FROM claimed RETURNING id,username,role,member_id,group_id",[codeHash,String(b.username||'').trim(),hash,salt]);
   if(!created.rows.length)return res.status(400).json({error:'邀请码无效、已使用或已过期'});
