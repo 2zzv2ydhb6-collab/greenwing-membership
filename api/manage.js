@@ -13,7 +13,11 @@ export default async function(req,res){
   const session=await db.query("SELECT u.id,u.username,u.role,u.member_id,u.group_id FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active=true LIMIT 1",[await tokenHash(token)]);
   if(!session.rows.length)return res.status(401).json({error:'登录已过期，请重新登录'});
   const currentUser=session.rows[0];
-  if(req.method!=='GET'&&currentUser.role!=='admin'&&currentUser.role!=='group_leader')return res.status(403).json({error:'普通会员只有查看权限'});
+  const lock=await db.query("SELECT value FROM system_settings WHERE key='emergency_lock' LIMIT 1");
+  if(lock.rows[0]?.value?.enabled===true&&currentUser.role!=='system_admin')return res.status(423).json({error:'系统目前处于紧急锁定状态，请联系系统管理员'});
+  const isSystemAdmin=currentUser.role==='system_admin';
+  const dataRole=isSystemAdmin?'admin':currentUser.role;
+  if(req.method!=='GET'&&currentUser.role!=='admin'&&currentUser.role!=='system_admin'&&currentUser.role!=='group_leader')return res.status(403).json({error:'普通会员只有查看权限'});
   if(req.method==='GET'){
    // Fetch all dashboard datasets in one database round-trip to reduce latency.
    const result=await db.query(`
@@ -69,14 +73,115 @@ export default async function(req,res){
       FROM app_users u LEFT JOIN members m ON m.id=u.member_id WHERE $1='admin' ORDER BY u.created_at DESC
      ) q),'[]'::jsonb)
     ) AS data
-   `,[currentUser.role,currentUser.member_id,currentUser.group_id]);
+   `,[dataRole,currentUser.member_id,currentUser.group_id]);
    const dashboard=result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]};
    const notificationRows=await db.query("SELECT n.id,n.title,n.body,n.category,n.created_at,n.read_at,s.username AS sender_name FROM user_notifications n LEFT JOIN app_users s ON s.id=n.sender_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 100",[currentUser.id]);
    dashboard.notifications=notificationRows.rows;
    dashboard.unreadNotifications=notificationRows.rows.filter(n=>!n.read_at).length;
+   if(isSystemAdmin){
+    const t0=Date.now();
+    const center=await db.query(`
+     SELECT jsonb_build_object(
+      'monitor',jsonb_build_object('database','online','checked_at',now(),'active_sessions',(SELECT count(*)::int FROM app_sessions WHERE expires_at>now()),'active_accounts',(SELECT count(*)::int FROM app_users WHERE active=true),'response_ms',0),
+      'stats',jsonb_build_object('members',(SELECT count(*)::int FROM members),'active_members',(SELECT count(*)::int FROM members WHERE status='active'),'groups',(SELECT count(*)::int FROM groups),'dues',(SELECT count(*)::int FROM dues),'events',(SELECT count(*)::int FROM events),'accounts',(SELECT count(*)::int FROM app_users),'complete_profiles',(SELECT count(*)::int FROM members WHERE NULLIF(trim(phone),'') IS NOT NULL AND joined_on IS NOT NULL),'incomplete_profiles',(SELECT count(*)::int FROM members WHERE NULLIF(trim(phone),'') IS NULL OR joined_on IS NULL)),
+      'settings',COALESCE((SELECT jsonb_object_agg(key,value) FROM system_settings),'{}'::jsonb),
+      'audit',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,actor_name,actor_role,action,target_type,target_id,details,created_at FROM system_audit_logs ORDER BY created_at DESC LIMIT 100) q),'[]'::jsonb),
+      'security',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,username,event_type,success,created_at FROM system_security_events ORDER BY created_at DESC LIMIT 100) q),'[]'::jsonb),
+      'backups',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,label,created_at FROM system_backups ORDER BY created_at DESC LIMIT 50) q),'[]'::jsonb),
+      'handovers',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT h.id,h.summary,h.status,h.created_at,h.accepted_at,o.username AS outgoing_name,i.username AS incoming_name FROM system_handover_records h LEFT JOIN app_users o ON o.id=h.outgoing_user_id LEFT JOIN app_users i ON i.id=h.incoming_user_id ORDER BY h.created_at DESC LIMIT 50) q),'[]'::jsonb)
+     ) AS center
+    `);
+    dashboard.systemCenter=center.rows[0]?.center||{};
+    dashboard.systemCenter.monitor.response_ms=Date.now()-t0;
+   }
    return res.json(dashboard);
   }
   const b=req.body||{}, action=b.action;
+  if(req.method!=='GET'&&!['mark_notification_read','mark_all_notifications_read'].includes(action)){
+   await db.query("INSERT INTO system_audit_logs(actor_id,actor_name,actor_role,action,details) VALUES($1,$2,$3,$4,$5::jsonb)",[currentUser.id,currentUser.username,currentUser.role,String(action||req.method),JSON.stringify({method:req.method})]);
+  }
+  if(action==='system_admin_set_role'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可调整账号权限'});
+   if(!ok(b.id)||!['system_admin','admin','group_leader','member'].includes(b.role))return res.status(400).json({error:'账号或权限无效'});
+   if(b.id===currentUser.id&&b.role!=='system_admin')return res.status(400).json({error:'不能降低当前系统管理员自己的权限'});
+   const target=await db.query("SELECT id,role FROM app_users WHERE id=$1",[b.id]);
+   if(!target.rows.length)return res.status(404).json({error:'账号不存在'});
+   if(target.rows[0].role==='system_admin'&&b.role!=='system_admin'){
+    const n=await db.query("SELECT count(*)::int AS n FROM app_users WHERE role='system_admin' AND active=true");
+    if(Number(n.rows[0].n)<=1)return res.status(409).json({error:'至少保留一名正常启用的系统管理员'});
+   }
+   const changed=await db.query("UPDATE app_users SET role=$2 WHERE id=$1 RETURNING id,username,role,active",[b.id,b.role]);
+   return res.json({user:changed.rows[0]});
+  }
+  if(action==='system_admin_emergency_lock'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可执行'});
+   await db.query("INSERT INTO system_settings(key,value,updated_by,updated_at) VALUES('emergency_lock',jsonb_build_object('enabled',$1::boolean),$2,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=now()",[!!b.enabled,currentUser.id]);
+   return res.json({enabled:!!b.enabled});
+  }
+  if(action==='system_admin_update_setting'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可修改系统设置'});
+   const allowed=['organization_name','maintenance_message','profile_completeness_required'];
+   if(!allowed.includes(b.key))return res.status(400).json({error:'不支持的系统设置'});
+   await db.query("INSERT INTO system_settings(key,value,updated_by,updated_at) VALUES($1,$2::jsonb,$3,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_by=EXCLUDED.updated_by,updated_at=now()",[b.key,JSON.stringify(b.value??{}),currentUser.id]);
+   return res.json({ok:true});
+  }
+  if(action==='system_admin_create_backup'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可创建备份'});
+   const snap=await db.query(`SELECT jsonb_build_object(
+    'version',1,'created_at',now(),
+    'members',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM members x),'[]'::jsonb),
+    'groups',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM groups x),'[]'::jsonb),
+    'dues',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM dues x),'[]'::jsonb),
+    'events',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM events x),'[]'::jsonb),
+    'attendance',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM attendance x),'[]'::jsonb),
+    'group_roles',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM group_roles x),'[]'::jsonb),
+    'member_status_history',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM member_status_history x),'[]'::jsonb),
+    'member_invites',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM member_invites x),'[]'::jsonb),
+    'user_links',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'member_id',member_id,'group_id',group_id)) FROM app_users),'[]'::jsonb)
+   ) AS snapshot`);
+   const label=String(b.label||'系统备份').slice(0,100);
+   const saved=await db.query("INSERT INTO system_backups(label,snapshot,created_by) VALUES($1,$2::jsonb,$3) RETURNING id,label,created_at,snapshot",[label,JSON.stringify(snap.rows[0].snapshot),currentUser.id]);
+   return res.json({backup:{id:saved.rows[0].id,label:saved.rows[0].label,created_at:saved.rows[0].created_at},snapshot:saved.rows[0].snapshot});
+  }
+  if(action==='system_admin_restore_preview'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可恢复数据'});
+   const r=await db.query("SELECT id,label,created_at,jsonb_build_object('members',jsonb_array_length(snapshot->'members'),'groups',jsonb_array_length(snapshot->'groups'),'dues',jsonb_array_length(snapshot->'dues'),'events',jsonb_array_length(snapshot->'events'),'attendance',jsonb_array_length(snapshot->'attendance')) AS counts FROM system_backups WHERE id=$1",[b.id]);
+   if(!r.rows.length)return res.status(404).json({error:'备份不存在'});
+   return res.json({backup:r.rows[0],warning:'恢复将覆盖会员、小组、会费、活动、考勤和相关历史数据。账号密码和登录账号不会被覆盖。'});
+  }
+  if(action==='system_admin_restore_backup'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可恢复数据'});
+   if(b.confirm_text!=='RESTORE'||! /^[0-9a-f-]{36}$/i.test(String(b.id||'')))return res.status(400).json({error:'请输入 RESTORE 并确认备份编号'});
+   const restoreSql=`DO $ DECLARE snap jsonb; BEGIN SELECT snapshot INTO snap FROM public.system_backups WHERE id='${b.id}'::uuid; IF snap IS NULL THEN RAISE EXCEPTION 'Backup not found'; END IF;
+    UPDATE public.app_users SET member_id=NULL,group_id=NULL;
+    DELETE FROM public.attendance; DELETE FROM public.dues; DELETE FROM public.group_roles; DELETE FROM public.member_status_history; DELETE FROM public.member_invites; DELETE FROM public.events; DELETE FROM public.groups; DELETE FROM public.members;
+    INSERT INTO public.members SELECT * FROM jsonb_populate_recordset(NULL::public.members,snap->'members');
+    INSERT INTO public.groups SELECT * FROM jsonb_populate_recordset(NULL::public.groups,snap->'groups');
+    INSERT INTO public.events SELECT * FROM jsonb_populate_recordset(NULL::public.events,snap->'events');
+    INSERT INTO public.dues SELECT * FROM jsonb_populate_recordset(NULL::public.dues,snap->'dues');
+    INSERT INTO public.group_roles SELECT * FROM jsonb_populate_recordset(NULL::public.group_roles,snap->'group_roles');
+    INSERT INTO public.member_status_history SELECT * FROM jsonb_populate_recordset(NULL::public.member_status_history,snap->'member_status_history');
+    INSERT INTO public.member_invites SELECT * FROM jsonb_populate_recordset(NULL::public.member_invites,snap->'member_invites');
+    INSERT INTO public.attendance SELECT * FROM jsonb_populate_recordset(NULL::public.attendance,snap->'attendance');
+    UPDATE public.app_users u SET member_id=l.member_id,group_id=l.group_id FROM jsonb_to_recordset(snap->'user_links') AS l(id uuid,member_id uuid,group_id uuid) WHERE u.id=l.id;
+   END $`;
+   await db.query(restoreSql);
+   await db.query("DELETE FROM app_sessions WHERE user_id<>$1",[currentUser.id]);
+   return res.json({ok:true,message:'数据恢复完成；其他账号需要重新登录'});
+  }
+  if(action==='system_admin_create_handover'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可创建交接'});
+   if(!ok(b.incoming_user_id)||!ok(b.summary))return res.status(400).json({error:'请选择接任账号并填写交接摘要'});
+   const r=await db.query("INSERT INTO system_handover_records(outgoing_user_id,incoming_user_id,summary,created_by) SELECT $1,u.id,$3,$1 FROM app_users u WHERE u.id=$2 AND u.active=true RETURNING id,status,created_at",[currentUser.id,b.incoming_user_id,String(b.summary).slice(0,4000)]);
+   if(!r.rows.length)return res.status(404).json({error:'接任账号不存在或已停用'});
+   return res.json({handover:r.rows[0]});
+  }
+  if(action==='system_admin_accept_handover'){
+   if(!isSystemAdmin)return res.status(403).json({error:'仅系统管理员可确认交接'});
+   const r=await db.query("UPDATE system_handover_records SET status='accepted',accepted_at=now() WHERE id=$1 AND incoming_user_id=$2 AND status='pending' RETURNING id,status,accepted_at",[b.id,currentUser.id]);
+   if(!r.rows.length)return res.status(404).json({error:'没有找到分配给当前账号的待确认交接'});
+   return res.json({handover:r.rows[0]});
+  }
   if(action==='mark_notification_read'){
    await db.query("UPDATE user_notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2",[b.id,currentUser.id]);
    return res.json({ok:true});
