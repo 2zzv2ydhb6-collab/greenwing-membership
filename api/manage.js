@@ -75,7 +75,7 @@ export default async function(req,res){
     ) AS data
    `,[dataRole,currentUser.member_id,currentUser.group_id]);
    const dashboard=result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]};
-   const notificationRows=await db.query("SELECT n.id,n.title,n.body,n.category,n.created_at,n.read_at,s.username AS sender_name FROM user_notifications n LEFT JOIN app_users s ON s.id=n.sender_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 100",[currentUser.id]);
+   const notificationRows=await db.query("SELECT n.id,n.title,n.body,n.category,n.created_at::text AS created_at,n.read_at::text AS read_at,s.username AS sender_name FROM user_notifications n LEFT JOIN app_users s ON s.id=n.sender_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 100",[currentUser.id]);
    dashboard.notifications=notificationRows.rows;
    dashboard.unreadNotifications=notificationRows.rows.filter(n=>!n.read_at).length;
    const publicName=await db.query("SELECT value FROM system_settings WHERE key='organization_name' LIMIT 1");
