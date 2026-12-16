@@ -73,6 +73,25 @@ export default async function(req,res){
    return res.json(result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]});
   }
   const b=req.body||{}, action=b.action;
+  if(action==='mark_notification_read'){
+   await db.query("UPDATE user_notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2",[b.id,currentUser.id]);
+   return res.json({ok:true});
+  }
+  if(action==='mark_all_notifications_read'){
+   await db.query("UPDATE user_notifications SET read_at=now() WHERE user_id=$1 AND read_at IS NULL",[currentUser.id]);
+   return res.json({ok:true});
+  }
+  if(action==='send_notification'){
+   if(!['admin','group_leader'].includes(currentUser.role))return res.status(403).json({error:'只有管理员或组长可以发送通知'});
+   if(!ok(b.title)||!ok(b.body))return res.status(400).json({error:'请填写通知标题和内容'});
+   if(currentUser.role==='group_leader'){
+    const r=await db.query("INSERT INTO user_notifications(user_id,title,body,category,sender_id) SELECT DISTINCT au.id,$1,$2,'group',$3 FROM app_users au JOIN group_roles gr ON gr.member_id=au.member_id WHERE gr.group_id=$4 AND au.active=true",[String(b.title).trim(),String(b.body).trim(),currentUser.id,currentUser.group_id]);
+    return res.json({sent:r.rowCount||0});
+   }
+   const target=['all','member','group_leader','admin'].includes(b.target)?b.target:'all';
+   const r=await db.query("INSERT INTO user_notifications(user_id,title,body,category,sender_id) SELECT id,$1,$2,'general',$3 FROM app_users WHERE active=true AND ($4='all' OR role=$4)",[String(b.title).trim(),String(b.body).trim(),currentUser.id,target]);
+   return res.json({sent:r.rowCount||0});
+  }
   if(currentUser.role==='group_leader'&&!['bulk_manage_group_members','record_dues','mark_attendance'].includes(action))return res.status(403).json({error:'组长只能管理自己小组的组员、会费和考勤'});
   if(action==='create_group_leader_invite'){
    if(!ok(b.member_id)||!ok(b.group_id))return res.status(400).json({error:'请选择组长会员档案和负责小组'});
