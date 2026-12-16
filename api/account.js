@@ -1,4 +1,4 @@
-import { db } from './lib/supabase-db.js';
+import { db } from '../lib/supabase-db.js';
 export const access = 'public';
 export const methods = ['GET','POST'];
 const enc=new TextEncoder();
