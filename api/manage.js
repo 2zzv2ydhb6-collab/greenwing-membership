@@ -96,7 +96,7 @@ export default async function(req,res){
    const r=await db.query("INSERT INTO user_notifications(user_id,title,body,category,sender_id) SELECT id,$1,$2,'general',$3 FROM app_users WHERE active=true AND ($4='all' OR role=$4)",[String(b.title).trim(),String(b.body).trim(),currentUser.id,target]);
    return res.json({sent:r.rowCount||0});
   }
-  if(currentUser.role==='group_leader'&&!['bulk_manage_group_members','record_dues','mark_attendance'].includes(action))return res.status(403).json({error:'组长只能管理自己小组的组员、会费和考勤'});
+  if(currentUser.role==='group_leader'&&!['bulk_manage_group_members','record_dues','mark_attendance','send_notification','mark_notification_read','mark_all_notifications_read'].includes(action))return res.status(403).json({error:'组长只能管理自己小组的组员、会费和考勤'});
   if(action==='create_group_leader_invite'){
    if(!ok(b.member_id)||!ok(b.group_id))return res.status(400).json({error:'请选择组长会员档案和负责小组'});
    const member=await db.query("SELECT id,name,member_no FROM members WHERE id=$1",[b.member_id]);
