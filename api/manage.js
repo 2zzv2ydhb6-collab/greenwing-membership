@@ -70,7 +70,11 @@ export default async function(req,res){
      ) q),'[]'::jsonb)
     ) AS data
    `,[currentUser.role,currentUser.member_id,currentUser.group_id]);
-   return res.json(result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]});
+   const dashboard=result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]};
+   const notificationRows=await db.query("SELECT n.id,n.title,n.body,n.category,n.created_at,n.read_at,s.username AS sender_name FROM user_notifications n LEFT JOIN app_users s ON s.id=n.sender_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 100",[currentUser.id]);
+   dashboard.notifications=notificationRows.rows;
+   dashboard.unreadNotifications=notificationRows.rows.filter(n=>!n.read_at).length;
+   return res.json(dashboard);
   }
   const b=req.body||{}, action=b.action;
   if(action==='mark_notification_read'){
