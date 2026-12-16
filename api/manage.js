@@ -1,4 +1,4 @@
-import { db } from './lib/supabase-db.js';
+import { db } from '../lib/supabase-db.js';
 export const access = 'public';
 export const methods = ['GET','POST','DELETE'];
 const ok = (v) => typeof v === 'string' && v.trim().length > 0;
