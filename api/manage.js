@@ -88,7 +88,7 @@ export default async function(req,res){
       'audit',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,actor_name,actor_role,action,target_type,target_id,details,created_at FROM system_audit_logs ORDER BY created_at DESC LIMIT 100) q),'[]'::jsonb),
       'security',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,username,event_type,success,created_at FROM system_security_events ORDER BY created_at DESC LIMIT 100) q),'[]'::jsonb),
       'backups',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT id,label,created_at FROM system_backups ORDER BY created_at DESC LIMIT 50) q),'[]'::jsonb),
-      'handovers',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT h.id,h.summary,h.status,h.created_at,h.accepted_at,o.username AS outgoing_name,i.username AS incoming_name FROM system_handover_records h LEFT JOIN app_users o ON o.id=h.outgoing_user_id LEFT JOIN app_users i ON i.id=h.incoming_user_id ORDER BY h.created_at DESC LIMIT 50) q),'[]'::jsonb)
+      'handovers',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (SELECT h.id,h.incoming_user_id,h.summary,h.status,h.created_at,h.accepted_at,o.username AS outgoing_name,i.username AS incoming_name FROM system_handover_records h LEFT JOIN app_users o ON o.id=h.outgoing_user_id LEFT JOIN app_users i ON i.id=h.incoming_user_id ORDER BY h.created_at DESC LIMIT 50) q),'[]'::jsonb)
      ) AS center
     `);
     dashboard.systemCenter=center.rows[0]?.center||{};
