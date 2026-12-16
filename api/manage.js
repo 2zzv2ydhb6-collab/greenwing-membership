@@ -15,17 +15,62 @@ export default async function(req,res){
   const currentUser=session.rows[0];
   if(req.method!=='GET'&&currentUser.role!=='admin'&&currentUser.role!=='group_leader')return res.status(403).json({error:'普通会员只有查看权限'});
   if(req.method==='GET'){
-   const [m,g,d,e,a,h,gr,u] = await Promise.all([
-    db.query("SELECT m.id,m.member_no,m.name,CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.phone ELSE NULL END AS phone,CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.email ELSE NULL END AS email,m.joined_on,m.status,CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.notes ELSE '' END AS notes,m.created_at,m.updated_at,CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.photo_url ELSE '' END AS photo_url FROM members m WHERE ($1='admin' OR ($1='group_leader' AND m.status IN ('active','suspended') AND EXISTS(SELECT 1 FROM app_users au WHERE au.member_id=m.id AND au.active=true) AND EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id)) OR m.id=$2) ORDER BY m.created_at DESC",[currentUser.role,currentUser.member_id,currentUser.group_id]),
-    db.query("SELECT g.*, (SELECT count(*) FROM group_roles r WHERE r.group_id=g.id) AS member_count, (SELECT m.name FROM group_roles r JOIN members m ON m.id=r.member_id WHERE r.group_id=g.id AND r.role='leader' LIMIT 1) AS leader, (SELECT m.name FROM group_roles r JOIN members m ON m.id=r.member_id WHERE r.group_id=g.id AND r.role='deputy' LIMIT 1) AS deputy FROM groups g WHERE ($1='admin' OR ($1='group_leader' AND g.id=$3) OR EXISTS(SELECT 1 FROM group_roles mine WHERE mine.group_id=g.id AND mine.member_id=$2)) ORDER BY g.name",[currentUser.role,currentUser.member_id,currentUser.group_id]),
-    db.query("SELECT d.*,m.name AS member_name,m.member_no,COALESCE(x.total_paid,0) AS group_paid_total,COALESCE(x.target_amount,d.amount) AS group_due_amount FROM dues d JOIN members m ON m.id=d.member_id LEFT JOIN (SELECT member_id,period,SUM(paid_amount) AS total_paid,MAX(amount) AS target_amount FROM dues GROUP BY member_id,period) x ON x.member_id=d.member_id AND x.period=d.period WHERE ($1='admin' OR ($1='group_leader' AND EXISTS(SELECT 1 FROM group_roles gr WHERE gr.member_id=d.member_id AND gr.group_id=$3)) OR d.member_id=$2) ORDER BY d.period DESC,m.name,d.created_at",[currentUser.role,currentUser.member_id,currentUser.group_id]),
-    db.query("SELECT * FROM events WHERE ($1 IN ('admin','group_leader') OR id IN (SELECT event_id FROM attendance WHERE member_id=$2)) ORDER BY event_date DESC",[currentUser.role,currentUser.member_id]),
-    db.query("SELECT a.*,m.name AS member_name,m.member_no,e.title AS event_title,e.event_date FROM attendance a JOIN members m ON m.id=a.member_id JOIN events e ON e.id=a.event_id WHERE ($1='admin' OR ($1='group_leader' AND EXISTS(SELECT 1 FROM group_roles gr WHERE gr.member_id=a.member_id AND gr.group_id=$3)) OR a.member_id=$2) ORDER BY e.event_date DESC,m.name",[currentUser.role,currentUser.member_id,currentUser.group_id]),
-    db.query("SELECT h.*,m.name AS member_name FROM member_status_history h JOIN members m ON m.id=h.member_id WHERE ($1='admin' OR h.member_id=$2) ORDER BY h.changed_at DESC LIMIT 100",[currentUser.role,currentUser.member_id]),
-    db.query("SELECT r.*,g.name AS group_name,m.name AS member_name,m.member_no FROM group_roles r JOIN groups g ON g.id=r.group_id JOIN members m ON m.id=r.member_id WHERE ($1='admin' OR ($1='group_leader' AND r.group_id=$3) OR r.member_id=$2) ORDER BY g.name,m.name",[currentUser.role,currentUser.member_id,currentUser.group_id]),
-    currentUser.role==='admin'?db.query("SELECT u.id,u.username,u.role,u.active,u.member_id,u.created_at,m.name AS member_name FROM app_users u LEFT JOIN members m ON m.id=u.member_id ORDER BY u.created_at DESC"):Promise.resolve({rows:[]})
-   ]);
-   return res.json({members:m.rows,groups:g.rows,dues:d.rows,events:e.rows,attendance:a.rows,statusHistory:h.rows,groupRoles:gr.rows,users:u.rows});
+   // Fetch all dashboard datasets in one database round-trip to reduce latency.
+   const result=await db.query(`
+    SELECT jsonb_build_object(
+     'members',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT m.id,m.member_no,m.name,
+       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.phone ELSE NULL END AS phone,
+       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.email ELSE NULL END AS email,
+       m.joined_on,m.status,
+       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.notes ELSE '' END AS notes,
+       m.created_at,m.updated_at,
+       CASE WHEN EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id) THEN m.photo_url ELSE '' END AS photo_url
+      FROM members m
+      WHERE ($1='admin' OR ($1='group_leader' AND m.status IN ('active','suspended') AND EXISTS(SELECT 1 FROM app_users au WHERE au.member_id=m.id AND au.active=true) AND EXISTS(SELECT 1 FROM group_roles own WHERE own.group_id=$3 AND own.member_id=m.id)) OR m.id=$2)
+      ORDER BY m.created_at DESC
+     ) q),'[]'::jsonb),
+     'groups',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT g.*,(SELECT count(*) FROM group_roles r WHERE r.group_id=g.id) AS member_count,
+       (SELECT m.name FROM group_roles r JOIN members m ON m.id=r.member_id WHERE r.group_id=g.id AND r.role='leader' LIMIT 1) AS leader,
+       (SELECT m.name FROM group_roles r JOIN members m ON m.id=r.member_id WHERE r.group_id=g.id AND r.role='deputy' LIMIT 1) AS deputy
+      FROM groups g
+      WHERE ($1='admin' OR ($1='group_leader' AND g.id=$3) OR EXISTS(SELECT 1 FROM group_roles mine WHERE mine.group_id=g.id AND mine.member_id=$2))
+      ORDER BY g.name
+     ) q),'[]'::jsonb),
+     'dues',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT d.*,m.name AS member_name,m.member_no,COALESCE(x.total_paid,0) AS group_paid_total,COALESCE(x.target_amount,d.amount) AS group_due_amount
+      FROM dues d JOIN members m ON m.id=d.member_id
+      LEFT JOIN (SELECT member_id,period,SUM(paid_amount) AS total_paid,MAX(amount) AS target_amount FROM dues GROUP BY member_id,period) x ON x.member_id=d.member_id AND x.period=d.period
+      WHERE ($1='admin' OR ($1='group_leader' AND EXISTS(SELECT 1 FROM group_roles gr WHERE gr.member_id=d.member_id AND gr.group_id=$3)) OR d.member_id=$2)
+      ORDER BY d.period DESC,m.name,d.created_at
+     ) q),'[]'::jsonb),
+     'events',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT * FROM events WHERE ($1 IN ('admin','group_leader') OR id IN (SELECT event_id FROM attendance WHERE member_id=$2)) ORDER BY event_date DESC
+     ) q),'[]'::jsonb),
+     'attendance',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT a.*,m.name AS member_name,m.member_no,e.title AS event_title,e.event_date
+      FROM attendance a JOIN members m ON m.id=a.member_id JOIN events e ON e.id=a.event_id
+      WHERE ($1='admin' OR ($1='group_leader' AND EXISTS(SELECT 1 FROM group_roles gr WHERE gr.member_id=a.member_id AND gr.group_id=$3)) OR a.member_id=$2)
+      ORDER BY e.event_date DESC,m.name
+     ) q),'[]'::jsonb),
+     'statusHistory',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT h.*,m.name AS member_name FROM member_status_history h JOIN members m ON m.id=h.member_id
+      WHERE ($1='admin' OR h.member_id=$2) ORDER BY h.changed_at DESC LIMIT 100
+     ) q),'[]'::jsonb),
+     'groupRoles',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT r.*,g.name AS group_name,m.name AS member_name,m.member_no
+      FROM group_roles r JOIN groups g ON g.id=r.group_id JOIN members m ON m.id=r.member_id
+      WHERE ($1='admin' OR ($1='group_leader' AND r.group_id=$3) OR r.member_id=$2)
+      ORDER BY g.name,m.name
+     ) q),'[]'::jsonb),
+     'users',COALESCE((SELECT jsonb_agg(to_jsonb(q)) FROM (
+      SELECT u.id,u.username,u.role,u.active,u.member_id,u.created_at,m.name AS member_name
+      FROM app_users u LEFT JOIN members m ON m.id=u.member_id WHERE $1='admin' ORDER BY u.created_at DESC
+     ) q),'[]'::jsonb)
+    ) AS data
+   `,[currentUser.role,currentUser.member_id,currentUser.group_id]);
+   return res.json(result.rows[0]?.data||{members:[],groups:[],dues:[],events:[],attendance:[],statusHistory:[],groupRoles:[],users:[]});
   }
   const b=req.body||{}, action=b.action;
   if(currentUser.role==='group_leader'&&!['bulk_manage_group_members','record_dues','mark_attendance'].includes(action))return res.status(403).json({error:'组长只能管理自己小组的组员、会费和考勤'});
